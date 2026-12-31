@@ -7,6 +7,12 @@
   <!-- Tailwind CSS -->
   
   <!-- Google Fonts: Share Tech Mono for CRT headers & Inter for readable body -->
+  
+  
+  
+
+  
+
   <link rel="stylesheet" href="app.css"><link rel="manifest" href="manifest.webmanifest"><link rel="apple-touch-icon" href="icon-180.png">
 <meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black"><meta name="apple-mobile-web-app-title" content="Companion">
 <style>
@@ -609,7 +615,14 @@
       }
       const cardId = deck.shift();
       state.activeCardId = cardId;
-      revealedBlurSet.clear();
+      if (deckName === 'encounterDeck' || deckName === 'settlementDeck') {
+        const other = id => String(id) !== String(cardId);
+        state.discards = state.discards.filter(other);
+        state.trashed = state.trashed.filter(other);
+        if (state.pending) delete state.pending[cardId];
+        if (state.staged.every(other)) state.staged.push(cardId);
+      }
+      revealedBlurSet.clear(); showAllBlur = false;
       logEvent('DRAW', `Drew [${cardId}] from ${deckName} (${deck.length} remaining).`);
       renderAll();
     }
@@ -631,8 +644,19 @@
       return [`${isStar ? (session.starFactionName||'Star faction') : (session.shieldFactionName||'Shield faction')}: ${count} influence → ${variable} = ${value}`];
     }
 
-    function executeOption(option, skipSpeech = false, recordHistory = true) {
+    function executeOption(option, skipSpeech = false, recordHistory = true, confirmed = false) {
       const card = getCard(state.activeCardId);
+      if (!confirmed) {
+        state.pending = state.pending || {};
+        if (state.pending[card.id]) return;
+        const idx = card.options.findIndex(o => String(o.id) === String(option.id));
+        state.pending[card.id] = { idx, option: JSON.parse(JSON.stringify(option)) };
+        const line = option.narration || option.text;
+        if (!skipSpeech && line) narrate(card.id, `option${option.id || idx + 1}`, line);
+        renderAll();
+        return;
+      }
+      delete state.pending?.[card.id];
       if (recordHistory) pushUndo(`resolve ${card.id} / ${option.label || 'option'}`);
       // Read narration automatically when option is clicked unless suppressed
       const spoken = option.narration || option.text;
@@ -682,6 +706,40 @@
             const summary = activeFactionInfluence('shield').join('; ');
             logEvent('FACTION', `Shield influence reference: ${summary || 'No faction tracks configured.'}`);
             showToast('Shield influence values recorded in the action log.', 'amber');
+          } else if (t === 'checkLast') {
+            const everywhere = [...Object.values(state.decks).flat(), ...state.staged, ...state.discards, ...state.trashed];
+            if (!ensureDeck('vault84Deck').length && !everywhere.some(i => i === '080' || i === '081')) {
+              const finale = state.traitorFound ? '081' : '080';
+              state.decks.vault84Deck.push(finale);
+              logEvent('VAULT', `Last Vault 84 card: added ${finale} to the Vault 84 deck.`);
+              showToast(`Last Vault 84 card: ${finale} added to the deck.`, 'amber');
+            }
+          } else if (t === 'vault84Special') {
+            state.traitorFound = true;
+            const swap = list => list.map(i => i === '080' ? '081' : i);
+            state.decks.vault84Deck = swap(ensureDeck('vault84Deck'));
+            state.staged = swap(state.staged);
+            logEvent('VAULT', 'Card 081 will be used instead of 080.');
+          } else if (t === 'vault109Special') {
+            const deck = ensureDeck('vault109Deck'), out = deck.filter(i => ['086', '088', '090', '092'].includes(i));
+            state.decks.vault109Deck = deck.filter(i => !out.includes(i));
+            state.trashed.push(...out);
+            logEvent('TRASH', `Vault 109 deck: trashed ${out.join(', ') || 'nothing'}.`);
+          } else if (t === 'vault7Special') {
+            const vault7 = ['194', '195', '196', '197', '198', '199'];
+            Object.keys(state.decks).forEach(k => { state.decks[k] = state.decks[k].filter(i => !vault7.includes(i)); });
+            state.staged = state.staged.filter(i => !vault7.includes(i));
+            state.trashed.push(...vault7.filter(i => !state.trashed.includes(i)));
+            logEvent('TRASH', 'Trashed the Vault 7 cards.');
+          } else if (t === 'multiAdd' && act.card) {
+            const ids = Object.keys(cardDB).filter(i => i === act.card || i.startsWith(`${act.card}(`));
+            ids.forEach(i => { if (!state.staged.includes(i)) state.staged.push(i); });
+            if (ids.length) logEvent('STAGE', `Draw and resolve: staged ${ids.join(', ')}.`);
+            else showToast(`Find card ${act.card} and resolve it by hand.`, 'amber');
+          } else if (t === 'deck224Special') {
+            const next = ensureDeck('encounterDeck').shift();
+            if (next && !state.staged.includes(next)) state.staged.push(next);
+            logEvent('DRAW', next ? `Encounter the next card: staged ${next}.` : 'Encounter deck is empty.');
           } else if (t === 'keep') {
             logEvent('KEEP', `Kept / updated token state on [${card.id}].`);
           }
@@ -789,7 +847,9 @@
         if (useVoice) browserSpeak(fallbackText);
         return;
       }
-      currentAudioUrl = URL.createObjectURL(file);
+      if (!file.size) { setAudioStatus(`${name} is empty on this device. Check that it is fully downloaded, then add it again.`); return; }
+      // Label the data as MP3: some file pickers supply no type, which Safari may refuse to play
+      currentAudioUrl = URL.createObjectURL(file.slice(0, file.size, 'audio/mpeg'));
       currentAudio = new Audio(currentAudioUrl);
       currentAudio.playbackRate = currentRate();
       currentAudio.onended = () => { if (generation === speechGeneration) { stopTTS(); setAudioStatus(`Finished ${name}.`); } };
@@ -797,7 +857,28 @@
         await currentAudio.play();
         if (generation === speechGeneration) { setSpeaking(true); setAudioStatus(`Playing ${name}.`); }
       } catch (err) {
-        if (generation === speechGeneration) { stopTTS(); setAudioStatus(`Could not play ${name}: ${err.message}`); }
+        if (generation !== speechGeneration) return;
+        // Second attempt: read the bytes ourselves instead of using a file link
+        let step = 'read';
+        try {
+          const url = await new Promise((res, rej) => {
+            const r = new FileReader();
+            r.onload = () => res(r.result); r.onerror = () => rej(r.error);
+            r.readAsDataURL(file.slice(0, file.size, 'audio/mpeg'));
+          });
+          if (generation !== speechGeneration) return;
+          step = 'play';
+          currentAudio.src = url;
+          currentAudio.playbackRate = currentRate();
+          await currentAudio.play();
+          setSpeaking(true); setAudioStatus(`Playing ${name}.`);
+        } catch (e2) {
+          if (generation !== speechGeneration) return;
+          stopTTS();
+          setAudioStatus(step === 'read'
+            ? `The browser cannot read ${name} from its folder (${e2?.name}). Move the audio folder to a local drive and select it again.`
+            : `Could not play ${name} (${Math.round(file.size / 1024)} KB) either way: ${e2.message}`);
+        }
       }
     }
     function narrateIntro(cardId) { narrate(cardId, 'intro', getCard(cardId).introNarration || getCard(cardId).intro); }
@@ -891,8 +972,14 @@
       const isStaged=state.staged.some(id=>String(id)===String(card.id));
       const cardStatus=isTrashed?'TRASHED':isDiscarded?'DISCARDED':isStaged?'STAGED':'LOOKUP / DECK';
       const isReadOnly = isDiscarded || isTrashed;
-      const optionsEnabled = isStaged && !isReadOnly;
-      const blurAreas = isReadOnly ? [] : (Array.isArray(card.blurAreas) ? card.blurAreas : []);
+      const pending = isStaged && !isReadOnly ? state.pending?.[card.id] : null;
+      const optionsEnabled = isStaged && !isReadOnly && !pending;
+      const continueBar = pending ? `<div class="p-3 rounded-lg border-2 border-pip-amber bg-pip-amber/10 space-y-2">
+        <p class="font-mono text-xs text-pip-amber">CHOSEN: ${pending.option.label}. Check your result, then continue.</p>
+        <button onclick="continuePending()" class="btn-pip w-full py-3 rounded-lg bg-pip-green text-black font-mono text-sm font-bold">CONTINUE &#9654;</button>
+        <button onclick="cancelPending()" class="btn-pip w-full py-2 rounded border border-pip-border text-pip-muted font-mono text-xs">Wrong choice? Go back</button>
+      </div>` : '';
+      const blurAreas = isReadOnly || !isEncounterCard(card) ? [] : (Array.isArray(card.blurAreas) ? card.blurAreas : []);
       const hoverAreas = isReadOnly ? [] : (Array.isArray(card.hoverAreas) ? card.hoverAreas : []);
       const currentCaps = getCardCaps(card.id);
       const hasCapTracker = Boolean(card.capTarget) || currentCaps > 0;
@@ -915,7 +1002,7 @@
               ${isStaged && !isReadOnly ? `<button onclick="adjustCardCaps('${card.id}', 1)" class="btn-pip px-2.5 py-1.5 rounded-lg border border-pip-amber/50 bg-[#0e110e] text-pip-amber font-mono text-xs hover:bg-pip-amber/15" title="Add Cap token to this card">
                 + Cap (${currentCaps}${card.capTarget ? '/' + card.capTarget : ''})
               </button>` : ''}
-              <button onclick="toggleAllBlur()" class="btn-pip px-3 py-1.5 rounded-lg border border-cyan-400/60 bg-cyan-500/10 text-cyan-300 font-mono text-xs hover:bg-cyan-500/20">
+              <button ${blurAreas.length ? '' : 'style="display:none"'} onclick="toggleAllBlur()" class="btn-pip px-3 py-1.5 rounded-lg border border-cyan-400/60 bg-cyan-500/10 text-cyan-300 font-mono text-xs hover:bg-cyan-500/20">
                 ${showAllBlur ? '&#128065; Hide Blur' : '&#128065; Reveal All'}
               </button>
               <button onclick="narrateIntro('${card.id}')" class="btn-pip px-3 py-1.5 rounded-lg border border-pip-amber/60 bg-pip-amber/10 text-pip-amber font-mono text-xs hover:bg-pip-amber/20">
@@ -978,7 +1065,7 @@
 
                 <!-- BLUR AREAS (Spoiler-free overlays from cardData.js) -->
                 ${blurAreas.map((area, bIdx) => {
-                  const isHidden = showAllBlur || revealedBlurSet.has(bIdx) || area.isVisible === false;
+                  const isHidden = showAllBlur || revealedBlurSet.has(bIdx) || area.isVisible === false || (pending && pending.idx === bIdx && blurAreas.length === card.options.length);
                   return `
                     <div
                       class="card-blur-zone ${isHidden ? 'revealed' : ''}"
@@ -1014,7 +1101,8 @@
               <p class="text-[11px] font-mono text-pip-muted mt-2 text-center">
                 Select the printed option that matches your physical board result. Click-to-reveal areas only reveal text.
               </p>
-              ${revealedBlurSet.size && !isReadOnly ? `<button onclick="continueAfterReveal()" class="w-full max-w-[390px] mt-2 py-2 rounded-lg border border-pip-green/70 bg-pip-green/10 text-pip-green font-mono text-xs font-bold hover:bg-pip-green/20">CONTINUE — KEEP CARD STAGED</button>` : ''}
+              ${continueBar}
+              ${revealedBlurSet.size && !isReadOnly && !pending ? `<button onclick="continueAfterReveal()" class="w-full max-w-[390px] mt-2 py-2 rounded-lg border border-pip-green/70 bg-pip-green/10 text-pip-green font-mono text-xs font-bold hover:bg-pip-green/20">CONTINUE — KEEP CARD STAGED</button>` : ''}
 
 
             </div>
@@ -1033,13 +1121,14 @@
 
               <div class="space-y-2">
                 <div class="text-[10px] font-mono uppercase tracking-widest text-pip-muted">SELECT AN OPTION:</div>
-                ${!optionsEnabled ? '<p class="text-[11px] font-mono text-pip-amber border border-pip-amber/30 bg-pip-amber/5 rounded p-2">OPTIONS LOCKED — stage this card to enable its interactions.</p>' : ''}
+                ${continueBar}
+                ${!optionsEnabled && !pending ? '<p class="text-[11px] font-mono text-pip-amber border border-pip-amber/30 bg-pip-amber/5 rounded p-2">OPTIONS LOCKED — stage this card to enable its interactions.</p>' : ''}
                 ${(card.options || []).map((opt, idx) => {
                   const branches = hasOutcomeBranches(opt);
                   const optText = String(opt.text || '').trim();
                   const outcomeOnlyLabel = /^fail\s*:/i.test(optText) ? 'FAILURE' : (/^succeed\s*:/i.test(optText) ? 'SUCCESS' : opt.label);
                   return `
-                  <div id="option-${idx}" class="w-full p-2.5 rounded-lg bg-[#141914] border border-pip-border">
+                  <div id="option-${idx}" class="w-full p-2.5 rounded-lg bg-[#141914] border ${pending && pending.idx === idx ? 'border-pip-amber' : 'border-pip-border'}">
                     <div class="font-mono text-xs text-pip-green">${outcomeOnlyLabel}</div>
                     ${opt.text ? `<p class="text-[11px] text-slate-300 mt-1 whitespace-pre-wrap">${opt.text}</p>` : ''}
                     ${opt.outcome ? `<p class="text-[10px] font-mono text-pip-muted mt-1">${opt.outcome}</p>` : ''}
@@ -1138,6 +1227,22 @@
 
     function hasOutcomeBranches(opt) {
       return Boolean(opt && (Array.isArray(opt.badActions) || Array.isArray(opt.goodActions) || opt.goodNarration || opt.badNarration));
+    }
+
+    function continuePending() {
+      const chosen = state.pending?.[state.activeCardId];
+      if (chosen) executeOption(chosen.option, true, true, true);
+    }
+    function cancelPending() {
+      delete state.pending?.[state.activeCardId];
+      revealedBlurSet.clear(); stopTTS(); renderAll();
+    }
+    // Encounter cards: E/S cards, plus any card that gets added to the encounter or settlement deck
+    function isEncounterCard(card) {
+      const decks = ['encounterDeck', 'settlementDeck'];
+      if (decks.includes(card.deck) || /^[ES]\d/.test(card.id)) return true;
+      return Object.values(cardDB).some(c => [c, ...(c.options || [])].some(o => (o.actions || []).some(a =>
+        [].concat(a.type).includes('add') && (a.addDeck || [a.deck || c.deck]).some(d => decks.includes(d)) && (a.addCardIDS || [c.id]).includes(card.id))));
     }
 
     function handleOptionClick(idx) {
@@ -1247,7 +1352,7 @@
     // External card database: the HTML stays lightweight; JSON is loaded separately.
     function validateCardDatabase(parsed){
       if(!parsed||typeof parsed!=='object'||Array.isArray(parsed)||!Object.keys(parsed).length)throw new Error('Expected a non-empty card database object keyed by card ID.');
-      const errors=[],warnings=[],knownActions=new Set(['stage','add','buildVault','discard','trash','specialStarAction','specialShieldAction','keep']);
+      const errors=[],warnings=[],knownActions=new Set(['checkLast','vault84Special','vault109Special','vault7Special','multiAdd','deck224Special','stage','add','buildVault','discard','trash','specialStarAction','specialShieldAction','keep']);
       for(const [key,card] of Object.entries(parsed)){
         if(!card||typeof card!=='object'||Array.isArray(card)){errors.push(`${key}: card entry must be an object`);continue;}
         if(String(card.id??'')!==String(key))errors.push(`${key}: id must match its database key`);
@@ -1357,7 +1462,7 @@
     let session={players:['Player 1','Player 2'],scenario:'',end:10,starProgress:0,shieldProgress:0,xValues:'',yValues:'',starFactionName:'Star faction',shieldFactionName:'Shield faction',gameOver:null,on:false,enemies:'',factionHistory:[]};
     let scenarioData={format:'fallout-bg-companion-scenarios',version:1,scenarios:{}};
     function safe(t){return String(t??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
-    function getSavePayload(){return {format:'fallout-bg-companion-save',version:1,savedAt:new Date().toISOString(),session:JSON.parse(JSON.stringify(session)),state:{decks:state.decks,staged:state.staged,discards:state.discards,trashed:state.trashed,activeCardId:state.activeCardId,cardCaps:state.cardCaps,logs:state.logs}};}
+    function getSavePayload(){return {format:'fallout-bg-companion-save',version:1,savedAt:new Date().toISOString(),session:JSON.parse(JSON.stringify(session)),state:{decks:state.decks,staged:state.staged,discards:state.discards,trashed:state.trashed,activeCardId:state.activeCardId,cardCaps:state.cardCaps,logs:state.logs,pending:state.pending||{},traitorFound:!!state.traitorFound}};}
     function saveSession(){try{localStorage.setItem(SESSION_KEY,JSON.stringify(getSavePayload()));}catch(e){console.warn('Autosave failed:',e);}}
     function validateSavePayload(data){
       if(!data||typeof data!=='object'||data.format!=='fallout-bg-companion-save'||!data.state||!data.session)throw new Error('This is not a Fallout BG Companion save file.');
@@ -1372,7 +1477,7 @@
     function applySavePayload(data){
       validateSavePayload(data);
       session={...session,...data.session,factionHistory:Array.isArray(data.session.factionHistory)?data.session.factionHistory:[]};
-      Object.assign(state,{decks:data.state.decks,staged:data.state.staged,discards:data.state.discards,trashed:data.state.trashed,activeCardId:data.state.activeCardId??null,cardCaps:data.state.cardCaps,logs:Array.isArray(data.state.logs)?data.state.logs:[]});
+      Object.assign(state,{decks:data.state.decks,staged:data.state.staged,discards:data.state.discards,trashed:data.state.trashed,activeCardId:data.state.activeCardId??null,cardCaps:data.state.cardCaps,logs:Array.isArray(data.state.logs)?data.state.logs:[],pending:data.state.pending||{},traitorFound:!!data.state.traitorFound});
       undoHistory.length=0;revealedBlurSet.clear();showAllBlur=false;stopTTS();
       localStorage.setItem(SESSION_KEY,JSON.stringify(getSavePayload()));
       document.getElementById('player-count').value=Math.max(1,Math.min(4,session.players.length));
@@ -1400,7 +1505,7 @@
         if(d.format==='fallout-bg-companion-save'){
           validateSavePayload(d);
           session={...session,...d.session,factionHistory:Array.isArray(d.session.factionHistory)?d.session.factionHistory:[]};
-          Object.assign(state,{decks:d.state.decks,staged:d.state.staged,discards:d.state.discards,trashed:d.state.trashed,activeCardId:d.state.activeCardId??null,cardCaps:d.state.cardCaps,logs:Array.isArray(d.state.logs)?d.state.logs:[]});
+          Object.assign(state,{decks:d.state.decks,staged:d.state.staged,discards:d.state.discards,trashed:d.state.trashed,activeCardId:d.state.activeCardId??null,cardCaps:d.state.cardCaps,logs:Array.isArray(d.state.logs)?d.state.logs:[],pending:d.state.pending||{},traitorFound:!!d.state.traitorFound});
           return;
         }
         const old=d.session||{};
